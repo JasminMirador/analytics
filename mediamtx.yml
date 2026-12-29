@@ -1,0 +1,52 @@
+###############################################
+# Minimal MediaMTX config for Streamer
+###############################################
+logLevel: info
+logDestinations: [stdout]
+
+readTimeout: 10s
+writeTimeout: 10s
+
+# Allow local API access without auth
+authMethod: internal
+authInternalUsers:
+  - user: any
+    pass:
+    ips: []
+    permissions:
+      - action: publish
+      - action: read
+      - action: playback
+  - user: any
+    pass:
+    ips: ["127.0.0.1", "::1"]
+    permissions:
+      - action: api
+      - action: metrics
+
+api: yes
+apiAddress: :9997
+
+rtsp: yes
+rtspAddress: :8554
+
+hls: yes
+hlsAddress: :8888
+hlsAllowOrigin: "*"
+
+webrtc: yes
+webrtcAddress: :8889
+webrtcAllowOrigin: "*"
+webrtcLocalUDPAddress: :8189
+
+paths:
+  # On-demand H.264 transcoding fallback for H.265/HEVC cameras
+  "~^(.+)_h264$":
+    source: publisher
+    runOnDemand: >
+      ffmpeg -rtsp_transport tcp -i rtsp://127.0.0.1:8554/$G1
+      -c:v libx264 -preset ultrafast -tune zerolatency -profile:v baseline -level 3.1
+      -pix_fmt yuv420p -g 30 -an -f rtsp rtsp://127.0.0.1:8554/$MTX_PATH
+    runOnDemandRestart: yes
+    runOnDemandStartTimeout: 15s
+    runOnDemandCloseAfter: 10s
