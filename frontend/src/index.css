@@ -603,6 +603,8 @@ body {
 .alert-meta {
   display: flex;
   justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
   font-size: 10px;
   color: var(--muted);
   margin-top: 4px;

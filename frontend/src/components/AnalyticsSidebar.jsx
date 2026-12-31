@@ -82,6 +82,19 @@ const ALERT_CATEGORIES = [
   { key: "crowd_density", label: "Crowd Density (m²)" },
 ];
 
+const formatAlertTimestamp = (ts) => {
+  const date = new Date(ts);
+  if (Number.isNaN(date.getTime())) return ts || "";
+  return date.toLocaleString(undefined, {
+    day: "2-digit",
+    month: "short",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+};
+
 export default function AnalyticsSidebar({ cameras }) {
   const [startAnalytics] = useStartAnalyticsMutation();
   const [stopAnalytics] = useStopAnalyticsMutation();
@@ -262,7 +275,7 @@ export default function AnalyticsSidebar({ cameras }) {
                     )}
                     <div className="alert-meta">
                       <span>{a.stream_name}</span>
-                      <span>{new Date(a.timestamp).toLocaleTimeString()}</span>
+                      <span>{formatAlertTimestamp(a.timestamp)}</span>
                     </div>
                   </div>
               </div>
@@ -335,7 +348,7 @@ export default function AnalyticsSidebar({ cameras }) {
             />
             <div className="alert-meta" style={{ marginTop: 8 }}>
               <span>{previewAlert.stream_name}</span>
-              <span>{new Date(previewAlert.timestamp).toLocaleString()}</span>
+              <span>{formatAlertTimestamp(previewAlert.timestamp)}</span>
             </div>
           </div>
         </div>

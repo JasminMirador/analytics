@@ -5,6 +5,7 @@ Manages RTSP camera records in SQLite and syncs stream paths with MediaMTX.
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import re
 import sqlite3
@@ -24,10 +25,12 @@ from analytics import AnalyticsManager, SNAPSHOTS_DIR
 
 load_dotenv(Path(__file__).parent / ".env")
 
+logger = logging.getLogger("streamer")
 MEDIAMTX_API = os.environ.get("MEDIAMTX_API_URL", "http://127.0.0.1:9997").rstrip("/")
 MEDIAMTX_RTSP_PORT = os.environ.get("MEDIAMTX_RTSP_PORT", "8554")
 DB_PATH = Path(os.environ.get("DB_PATH", str(Path(__file__).parent / "cameras.db")))
 analytics_manager = AnalyticsManager(rtsp_port=MEDIAMTX_RTSP_PORT, db_path=DB_PATH)
+_registration_errors: dict[str, str] = {}
 
 
 # ---------------------------------------------------------------------------
@@ -225,36 +228,48 @@ def resolve_youtube_stream_url(youtube_url: str) -> str:
 
 
 def register_camera_in_mediamtx(cam: dict) -> dict:
+    stream_name = cam["stream_name"]
     source_url = cam["rtsp_url"]
     if is_youtube_url(source_url):
         try:
             source_url = resolve_youtube_stream_url(source_url)
         except Exception as exc:
-            return {"ok": False, "status_code": 0, "error": str(exc)}
+            err = str(exc)
+            logger.warning("Failed to resolve YouTube URL for '%s': %s", stream_name, err)
+            _registration_errors[stream_name] = err
+            return {"ok": False, "status_code": 0, "error": err}
 
     main_payload = _build_path_payload(source_url, cam.get("rtsp_transport", "automatic"))
-    result = _upsert_mediamtx_path(cam["stream_name"], main_payload)
+    result = _upsert_mediamtx_path(stream_name, main_payload)
+    if result.get("ok"):
+        _registration_errors.pop(stream_name, None)
+    else:
+        err = result.get("error") or f"MediaMTX HTTP {result.get('status_code', 0)}"
+        logger.warning("Failed to register '%s' in MediaMTX: %s", stream_name, err)
+        _registration_errors[stream_name] = err
+
     if cam.get("sub_stream_rtsp"):
         sub_payload = _build_path_payload(cam["sub_stream_rtsp"], cam.get("rtsp_transport", "automatic"))
-        _upsert_mediamtx_path(f"{cam['stream_name']}_sub", sub_payload)
+        _upsert_mediamtx_path(f"{stream_name}_sub", sub_payload)
     return result
 
 
 def unregister_camera_from_mediamtx(stream_name: str) -> None:
+    _registration_errors.pop(stream_name, None)
     _delete_mediamtx_path(stream_name)
     _delete_mediamtx_path(f"{stream_name}_sub")
 
 
-def fetch_mediamtx_active_paths() -> dict[str, bool]:
-    """Returns {path_name: ready_bool} from MediaMTX runtime API."""
+def fetch_mediamtx_active_paths() -> Optional[dict[str, bool]]:
+    """Returns {path_name: ready_bool} from MediaMTX runtime API, or None if unreachable."""
     try:
         res = requests.get(f"{MEDIAMTX_API}/v3/paths/list", timeout=3)
         if res.status_code != 200:
-            return {}
+            return None
         items = res.json().get("items") or []
         return {item["name"]: bool(item.get("ready")) for item in items if "name" in item}
     except Exception:
-        return {}
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -306,19 +321,20 @@ def health():
     return {
         "status": "ok",
         "mediamtx_reachable": mtx_paths is not None,
-        "active_paths": len(mtx_paths),
+        "active_paths": len(mtx_paths) if mtx_paths is not None else 0,
     }
 
 
 @app.get("/api/cameras")
 def list_cameras():
-    active_paths = fetch_mediamtx_active_paths()
+    active_paths = fetch_mediamtx_active_paths() or {}
     with get_conn() as conn:
         rows = conn.execute("SELECT * FROM cameras ORDER BY id DESC").fetchall()
     result = []
     for row in rows:
         cam = row_to_dict(row)
         cam["online"] = bool(active_paths.get(cam["stream_name"], False)) if cam["enabled"] else False
+        cam["error"] = _registration_errors.get(cam["stream_name"], "") if cam["enabled"] else ""
         cam["has_sub_stream"] = bool(cam.get("sub_stream_rtsp"))
         cam["mediamtx_rtsp_url"] = f"rtsp://127.0.0.1:{MEDIAMTX_RTSP_PORT}/{cam['stream_name']}"
         cam["analytics"] = analytics_manager.status(cam["id"])

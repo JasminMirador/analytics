@@ -22,6 +22,7 @@ function WebRTCPlayer({
   const pcRef = useRef(null);
   const sessionUrlRef = useRef(null);
   const lastStatsRef = useRef({ bytes: 0, ts: 0, frames: 0 });
+  const retryAttemptRef = useRef(0);
 
   const [currentKey, setCurrentKey] = useState(streamKey);
   const [status, setStatus] = useState("connecting");
@@ -30,6 +31,7 @@ function WebRTCPlayer({
   const [stats, setStats] = useState({ mbps: null, res: null, fps: null });
 
   useEffect(() => {
+    retryAttemptRef.current = 0;
     setCurrentKey(streamKey);
   }, [streamKey]);
 
@@ -75,6 +77,7 @@ function WebRTCPlayer({
         if (cancelled) return;
         const s = pc.connectionState;
         if (s === "connected") {
+          retryAttemptRef.current = 0;
           setStatus("connected");
         } else if (s === "failed" || s === "disconnected") {
           setStatus("reconnecting");
@@ -108,12 +111,34 @@ function WebRTCPlayer({
         });
 
         if (!res.ok) {
-          // Try _h264 transcoded fallback once if base stream fails (e.g. H.265)
-          if (!currentKey.endsWith("_h264") && !currentKey.endsWith("_sub")) {
+          let detail = "";
+          try {
+            const raw = await res.text();
+            try {
+              const parsed = JSON.parse(raw);
+              detail = parsed?.error || raw;
+            } catch {
+              detail = raw;
+            }
+          } catch {
+            // ignore body read errors
+          }
+          detail = (detail || "").trim();
+
+          const isMissingPath =
+            res.status === 404 ||
+            /not configured|not found|not ready|no stream is available/i.test(detail);
+
+          // Try _h264 transcoded fallback once only for codec/track issues (e.g. H.265)
+          if (
+            !isMissingPath &&
+            !currentKey.endsWith("_h264") &&
+            !currentKey.endsWith("_sub")
+          ) {
             setCurrentKey(`${currentKey}_h264`);
             return;
           }
-          throw new Error(`WHEP HTTP ${res.status}`);
+          throw new Error(detail ? `WHEP HTTP ${res.status}: ${detail}` : `WHEP HTTP ${res.status}`);
         }
 
         const location = res.headers.get("Location");
@@ -129,7 +154,16 @@ function WebRTCPlayer({
         if (onFallbackToHls) {
           onFallbackToHls();
         } else {
-          retryTimer = setTimeout(connect, 4000);
+          const delay = Math.min(4000 * Math.pow(2, retryAttemptRef.current), 15000);
+          retryAttemptRef.current = Math.min(retryAttemptRef.current + 1, 3);
+          retryTimer = setTimeout(() => {
+            if (cancelled) return;
+            if (currentKey !== streamKey) {
+              setCurrentKey(streamKey);
+            } else {
+              connect();
+            }
+          }, delay);
         }
       }
     };

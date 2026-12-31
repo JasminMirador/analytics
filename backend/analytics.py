@@ -104,6 +104,8 @@ class CameraAnalyticsWorker:
         self.output_stream = f"{stream_name}_analytics"
         self.output_rtsp = f"rtsp://127.0.0.1:{rtsp_port}/{self.output_stream}"
         self.target_fps = max(1.0, min(float(target_fps), 30.0))
+        self.imgsz = int(os.environ.get("YOLO_IMGSZ", "960"))
+        self.conf_thresh = float(os.environ.get("YOLO_CONF", "0.20"))
         if model_name:
             self.model_name = model_name
         else:
@@ -137,6 +139,7 @@ class CameraAnalyticsWorker:
         self._last_crowd_alert_ts: float = 0.0
         self._ped_signal: str = "UNKNOWN"
         self._waiting_crowd: int = 0
+        self._crowd_level: str = "LOW"
         self._track_motion: Dict[int, Tuple[float, float, float]] = {}
         self._alerted_pairs: Dict[Tuple[int, int], float] = {}
         self._alerted_violation_ids: Set[Tuple[str, int]] = set()
@@ -312,6 +315,8 @@ class CameraAnalyticsWorker:
                 "features": dict(self.features),
                 "ped_signal": self._ped_signal,
                 "waiting_crowd": self._waiting_crowd,
+                "crowd_level": self._crowd_level,
+                "is_crowd": self.active_counts.get("person", 0) >= 5,
                 "ped_crossing": {
                     "entering": self._ped_entering,
                     "leaving": self._ped_leaving,
@@ -384,10 +389,9 @@ class CameraAnalyticsWorker:
         while not self._stop_event.is_set():
             cmd = [
                 ffmpeg_bin,
-                "-threads", "2",
                 "-rtsp_transport", "tcp",
-                "-fflags", "nobuffer",
-                "-flags", "low_delay",
+                "-fflags", "+genpts+discardcorrupt",
+                "-err_detect", "ignore_err",
                 "-i", self.input_rtsp,
                 "-vf", f"fps={decode_fps},scale={w}:{h}",
                 "-f", "rawvideo",
@@ -551,8 +555,10 @@ class CameraAnalyticsWorker:
                     persist=True,
                     tracker="bytetrack.yaml",
                     classes=class_ids,
-                    imgsz=416,
-                    conf=0.45,
+                    imgsz=self.imgsz,
+                    conf=self.conf_thresh,
+                    iou=0.65,
+                    max_det=300,
                     verbose=False,
                 )
 
@@ -857,16 +863,24 @@ class CameraAnalyticsWorker:
                     blended = cv2.addWeighted(frame, 0.65, hm_color, 0.35, 0)
                     frame[mask] = blended[mask]
 
+            ped_now = active_now["person"]
+            veh_count = active_now["car"] + active_now["bus"] + active_now["truck"]
+            crowd_level = "HIGH" if ped_now >= 15 else "MODERATE" if ped_now >= 8 else "LOW"
+            is_crowd = ped_now >= 5
+
             if feat["crowd_alert"]:
-                veh_count = active_now["car"] + active_now["bus"] + active_now["truck"]
-                if (active_now["person"] >= 5 or veh_count >= 5) and (now_ts - self._last_crowd_alert_ts >= 15.0):
+                if (is_crowd or veh_count >= 5) and (now_ts - self._last_crowd_alert_ts >= 15.0):
                     self._last_crowd_alert_ts = now_ts
+                    if is_crowd:
+                        alert_msg = f"Crowd detected ({crowd_level}): {ped_now} pedestrians, {veh_count} vehicles in frame"
+                    else:
+                        alert_msg = f"High traffic: {veh_count} vehicles, {ped_now} pedestrians in frame"
                     pending_alerts.append({
                         "camera_id": self.camera_id,
                         "stream_name": self.stream_name,
                         "type": "traffic_spike",
                         "severity": "warning",
-                        "message": f"High activity: {active_now['person']} pedestrians, {veh_count} vehicles in frame",
+                        "message": alert_msg,
                         "timestamp": datetime.now(timezone.utc).isoformat(),
                     })
 
@@ -876,15 +890,17 @@ class CameraAnalyticsWorker:
 
             sig_txt = f" | SIG:{ped_signal}" if feat["signal_violations"] else ""
             wait_txt = f" WAIT:{waiting_count}" if feat["dwell_stalled"] else ""
+            crowd_txt = f" | CROWD:{crowd_level}({ped_now})" if is_crowd else ""
             hud = (
                 f"YOLO+ByteTrack | {fps_val:.1f} FPS | "
-                f"P:{active_now['person']} C:{active_now['car']} "
-                f"B:{active_now['bicycle']} M:{active_now['motorcycle']}{sig_txt}{wait_txt}"
+                f"P:{ped_now} C:{active_now['car']} "
+                f"B:{active_now['bicycle']} M:{active_now['motorcycle']}{sig_txt}{wait_txt}{crowd_txt}"
             )
-            cv2.rectangle(frame, (8, 8), (740, 34), (15, 20, 30), -1)
+            cv2.rectangle(frame, (8, 8), (min(out_w - 8, 820), 34), (15, 20, 30), -1)
+            hud_color = (0, 180, 255) if is_crowd else (20, 230, 190)
             cv2.putText(
                 frame, hud, (14, 26),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.50, (20, 230, 190), 1, cv2.LINE_AA
+                cv2.FONT_HERSHEY_SIMPLEX, 0.48, hud_color, 1, cv2.LINE_AA
             )
 
             ok_jpg, jpg_buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 72])
@@ -918,6 +934,7 @@ class CameraAnalyticsWorker:
                 self.processing_fps = fps_val
                 self._ped_signal = ped_signal
                 self._waiting_crowd = waiting_count
+                self._crowd_level = crowd_level
 
             with self._jpeg_cond:
                 self._overlay_seq += 1
@@ -1067,7 +1084,7 @@ class AnalyticsManager:
     def get_alerts(self, after_id: int = 0) -> Tuple[int, List[dict]]:
         with self._alert_lock:
             if after_id <= 0:
-                return self._alert_seq, list(self._alerts[:50])
+                return self._alert_seq, list(self._alerts[:100])
             fresh = [a for a in self._alerts if a["id"] > after_id]
             return self._alert_seq, fresh
 

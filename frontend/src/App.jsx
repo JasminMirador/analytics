@@ -277,6 +277,13 @@ export default function App() {
                           alt={`${cam.name} AI Analytics`}
                           className="player-video"
                         />
+                      ) : !cam.online ? (
+                        <div className="player-overlay">
+                          {!cam.error && <div className="spinner" />}
+                          <span className="overlay-text" style={{ padding: "0 16px", textAlign: "center" }}>
+                            {cam.error ? `Stream error: ${cam.error}` : "Waiting for stream..."}
+                          </span>
+                        </div>
                       ) : protocol === "webrtc" ? (
                         <WebRTCPlayer streamKey={streamKey} maxBitrate={maxBitrate} />
                       ) : (
@@ -310,6 +317,14 @@ export default function App() {
                           )}
                           {cam.analytics?.features?.dwell_stalled !== false && (
                             <span className="chip">Waiting: <b>{cam.analytics?.waiting_crowd ?? 0}</b></span>
+                          )}
+                          {cam.analytics?.is_crowd && (
+                            <span
+                              className="chip"
+                              style={{ background: "rgba(245, 158, 11, 0.2)", color: "#fbbf24" }}
+                            >
+                              Crowd: <b>{cam.analytics?.crowd_level || "HIGH"} ({cam.analytics?.active_counts?.person ?? 0})</b>
+                            </span>
                           )}
                           {cam.analytics?.features?.ped_crossing !== false && (
                             <span className="chip zone">
